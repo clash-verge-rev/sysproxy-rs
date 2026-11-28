@@ -2,6 +2,7 @@ mod network;
 
 pub use network::NetworkServiceMonitor;
 
+use crate::owned_proxy_match::{self, ManagedProxyFields};
 use crate::{Autoproxy, Error, ProxyEndpoint, ProxySnapshot, Result, Sysproxy, WriteProgress};
 use log::debug;
 use std::ffi::c_int;
@@ -319,8 +320,6 @@ impl Autoproxy {
     }
 }
 
-type ManagedProxyFields = Vec<Option<Vec<u8>>>;
-
 fn managed_proxy_fields(dict: &CFDictionary<CFString, CFType>) -> Result<ManagedProxyFields> {
     use system_configuration::core_foundation::propertylist::{
         create_data, kCFPropertyListBinaryFormat_v1_0,
@@ -603,6 +602,26 @@ pub(crate) fn clear_privileged_native_if_unchanged(
     })?;
     writer.finish()?;
     Ok(cleared)
+}
+
+pub(crate) fn privileged_native_matches_owned(
+    receipt: &PrivilegedProxyReceipt,
+    system: &Sysproxy,
+    auto: &Autoproxy,
+) -> Result<bool> {
+    let mut writer = NativeProxyWriter::open()?;
+    if writer.service_id != receipt.service_id {
+        writer.finish()?;
+        return Ok(false);
+    }
+    let current = managed_proxy_fields(&writer.config.to_immutable())?;
+    // Build the desired fields with the same encoding as an actual write, in memory only.
+    writer.set_global(&system.host, system.port, &system.bypass, system.enable);
+    writer.set_pac(&auto.url, auto.enable);
+    let desired = managed_proxy_fields(&writer.config.to_immutable())?;
+    let matches = owned_proxy_match::matches(&current, &desired, &receipt.states);
+    writer.finish()?;
+    Ok(matches)
 }
 
 fn clear_owned_fields(
