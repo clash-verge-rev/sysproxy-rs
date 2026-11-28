@@ -54,6 +54,20 @@ pub fn apply_privileged_native_owned(
     macos::apply_privileged_native_owned(system, auto, before_write)
 }
 
+/// Checks that the active service still has the exact managed fields of a successful owned apply.
+/// This reads under the native preferences lock without staging, committing, or applying changes.
+#[cfg(target_os = "macos")]
+pub fn privileged_native_matches_owned(
+    receipt: &PrivilegedProxyReceipt,
+    system: &Sysproxy,
+    auto: &Autoproxy,
+) -> Result<bool> {
+    macos::privileged_native_matches_owned(receipt, system, auto)
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod owned_proxy_match;
+
 /// Clears only the receipt's service, only if its managed proxy fields still match, under one lock.
 /// The callback must persist the updated receipt before a possible partial clear.
 /// On failure, keep the mutated receipt: it also identifies this clear's possible partial commit.
