@@ -140,25 +140,7 @@ impl Sysproxy {
         let scp = SCPreferences::default(&CFString::new("sysproxy-rs"));
         let service_uuid = get_active_network_service_uuid(&scp)?;
         let proxies_dict = resolve_proxies_dict(&scp, &service_uuid)?;
-
-        let endpoint = |proxy_type: ProxyType| -> Result<ProxyEndpoint> {
-            let switched_on = read_bool_flag(&proxies_dict, proxy_type.as_enable());
-            let parsed = parse_proxies_from_dict(&proxies_dict, proxy_type)?;
-            Ok(ProxyEndpoint {
-                host: parsed.host,
-                port: parsed.port,
-                enable: parsed.enable,
-                switched_on,
-            })
-        };
-        Ok(ProxySnapshot {
-            socks: endpoint(ProxyType::Socks)?,
-            http: endpoint(ProxyType::Http)?,
-            https: endpoint(ProxyType::Https)?,
-            auto: parse_proxyauto_from_dict(&proxies_dict)?,
-            auto_switched_on: read_bool_flag(&proxies_dict, "ProxyAutoConfigEnable"),
-            bypass: parse_bypass_from_dict(&proxies_dict)?.join(","),
-        })
+        snapshot_from_dict(&proxies_dict)
     }
 
     #[inline]
@@ -966,6 +948,50 @@ fn parse_proxyauto_from_dict(cfd: &CFDictionary<CFString, CFType>) -> Result<Aut
     Ok(Autoproxy { enable, url })
 }
 
+fn snapshot_from_dict(cfd: &CFDictionary<CFString, CFType>) -> Result<ProxySnapshot> {
+    let endpoint = |proxy_type: ProxyType| -> Result<ProxyEndpoint> {
+        let switched_on = read_bool_flag(cfd, proxy_type.as_enable());
+        let parsed = parse_proxies_from_dict(cfd, proxy_type)?;
+        Ok(ProxyEndpoint {
+            host: parsed.host,
+            port: parsed.port,
+            enable: parsed.enable,
+            switched_on,
+        })
+    };
+    let mut snapshot = ProxySnapshot {
+        socks: endpoint(ProxyType::Socks)?,
+        http: endpoint(ProxyType::Http)?,
+        https: endpoint(ProxyType::Https)?,
+        auto: parse_proxyauto_from_dict(cfd)?,
+        auto_switched_on: read_bool_flag(cfd, "ProxyAutoConfigEnable"),
+        bypass: String::new(),
+    };
+    snapshot.bypass = snapshot_bypass(cfd, snapshot.is_all_disabled())?;
+    Ok(snapshot)
+}
+
+fn snapshot_bypass(cfd: &CFDictionary<CFString, CFType>, all_disabled: bool) -> Result<String> {
+    let entries = parse_bypass_from_dict(cfd)?;
+    if all_disabled {
+        return Ok(entries.join(","));
+    }
+    let raw = get_proxy_value(cfd, "ExceptionsList")
+        .map(|value| {
+            value
+                .downcast::<CFArray>()
+                .ok_or(Error::SystemConfiguration("invalid proxy bypass list"))
+        })
+        .transpose()?;
+    if raw.is_some_and(|array| array.len() as usize != entries.len())
+        || matches!(entries.as_slice(), [entry] if entry.is_empty())
+        || entries.iter().any(|entry| entry.contains(','))
+    {
+        return Err(Error::SystemConfiguration("ambiguous proxy bypass list"));
+    }
+    Ok(entries.join(","))
+}
+
 fn parse_bypass_from_dict(cfd: &CFDictionary<CFString, CFType>) -> Result<Vec<String>> {
     let Some(bypass_list_raw) =
         get_proxy_value(cfd, "ExceptionsList").and_then(|x| x.downcast::<CFArray>())
@@ -1475,9 +1501,34 @@ fn managed_proxy_fields_preserve_raw_bypass_and_absent_values() -> Result<()> {
         CFArray::from_CFTypes(&[CFString::new("a,b")]).as_CFType(),
     )]);
     let split = CFDictionary::from_CFType_pairs(&[(
-        key,
+        key.clone(),
         CFArray::from_CFTypes(&[CFString::new("a"), CFString::new("b")]).as_CFType(),
     )]);
+    let blank = CFDictionary::from_CFType_pairs(&[(
+        key.clone(),
+        CFArray::from_CFTypes(&[CFString::new("")]).as_CFType(),
+    )]);
+    let empty = CFDictionary::from_CFType_pairs(&[(
+        key,
+        CFArray::<CFString>::from_CFTypes(&[]).as_CFType(),
+    )]);
+    assert!(snapshot_bypass(&joined, false).is_err());
+    assert_eq!(snapshot_bypass(&joined, true)?, "a,b");
+    assert_eq!(snapshot_from_dict(&joined)?.bypass, "a,b");
+    let active = CFDictionary::from_CFType_pairs(&[
+        (
+            CFString::from_static_string("ExceptionsList"),
+            CFArray::from_CFTypes(&[CFString::new("a,b")]).as_CFType(),
+        ),
+        (
+            CFString::from_static_string("HTTPEnable"),
+            CFNumber::from(1).as_CFType(),
+        ),
+    ]);
+    assert!(snapshot_from_dict(&active).is_err());
+    assert_eq!(snapshot_bypass(&split, false)?, "a,b");
+    assert!(snapshot_bypass(&blank, false).is_err());
+    assert_eq!(snapshot_bypass(&empty, false)?, "");
     assert_eq!(
         parse_bypass_from_dict(&joined)?.join(","),
         parse_bypass_from_dict(&split)?.join(",")
@@ -1495,6 +1546,36 @@ fn managed_proxy_fields_preserve_raw_bypass_and_absent_values() -> Result<()> {
         managed_proxy_fields(&missing)?,
         managed_proxy_fields(&disabled)?
     );
+    Ok(())
+}
+
+#[test]
+fn snapshot_bypass_rejects_non_string_array_elements() -> Result<()> {
+    let mixed = CFDictionary::from_CFType_pairs(&[(
+        CFString::from_static_string("ExceptionsList"),
+        CFArray::from_CFTypes(&[
+            CFString::new("a").as_CFType(),
+            CFNumber::from(7).as_CFType(),
+        ])
+        .as_CFType(),
+    )]);
+    assert_eq!(parse_bypass_from_dict(&mixed)?, vec!["a"]);
+    assert!(snapshot_bypass(&mixed, false).is_err());
+    assert_eq!(snapshot_bypass(&mixed, true)?, "a");
+    Ok(())
+}
+
+#[test]
+fn snapshot_bypass_rejects_non_array_but_accepts_absence() -> Result<()> {
+    let malformed = CFDictionary::from_CFType_pairs(&[(
+        CFString::from_static_string("ExceptionsList"),
+        CFString::new("a").as_CFType(),
+    )]);
+    let missing = CFDictionary::<CFString, CFType>::from_CFType_pairs(&[]);
+    assert!(parse_bypass_from_dict(&malformed)?.is_empty());
+    assert!(snapshot_bypass(&malformed, false).is_err());
+    assert_eq!(snapshot_bypass(&malformed, true)?, "");
+    assert_eq!(snapshot_bypass(&missing, false)?, "");
     Ok(())
 }
 
