@@ -37,12 +37,17 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinInet",
     "Win32_NetworkManagement_Rras",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_System_Memory",
 ] }
 
 [dev-dependencies]
 serial_test = "3.1"
 criterion = "0.7"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+tempfile = "3"
+windows = { version = "0.62", features = ["Win32_System_Registry"] }
 
 [[bench]]
 name = "macos_behavior"

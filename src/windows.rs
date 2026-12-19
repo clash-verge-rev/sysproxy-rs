@@ -1,5 +1,10 @@
 use crate::{Autoproxy, Result, Sysproxy};
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    ffi::{OsString, c_void},
+    mem::size_of,
+    os::windows::ffi::OsStringExt,
+    sync::{Mutex, PoisonError},
+};
 use url::Url;
 use windows::{
     Win32::{
@@ -17,13 +22,15 @@ use windows::{
 };
 use winreg::{RegKey, enums};
 
+mod ras_proxy;
+
 pub use windows::core::Error as Win32Error;
 
 const SUB_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const POLICY_SUB_KEY: &str =
     "SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
-fn open_internet_settings() -> Result<RegKey> {
+fn internet_settings_root() -> Result<RegKey> {
     let policy = RegKey::predef(enums::HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(POLICY_SUB_KEY, enums::KEY_QUERY_VALUE)
         .and_then(|key| key.get_value::<u32, _>("ProxySettingsPerUser"));
@@ -33,7 +40,11 @@ fn open_internet_settings() -> Result<RegKey> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => enums::HKEY_CURRENT_USER,
         Err(error) => return Err(error.into()),
     };
-    Ok(RegKey::predef(root).open_subkey_with_flags(SUB_KEY, enums::KEY_QUERY_VALUE)?)
+    Ok(RegKey::predef(root))
+}
+
+fn open_internet_settings() -> Result<RegKey> {
+    Ok(internet_settings_root()?.open_subkey_with_flags(SUB_KEY, enums::KEY_QUERY_VALUE)?)
 }
 
 fn encode_wide<S: AsRef<std::ffi::OsStr>>(string: S) -> Vec<u16> {
@@ -43,20 +54,19 @@ fn encode_wide<S: AsRef<std::ffi::OsStr>>(string: S) -> Vec<u16> {
 }
 
 /// unset proxy
-///
-/// **对于包含中文字符的拨号连接或 VPN 连接，可能无法正确设置其代理，建议使用全英文重命名该连接名称**
 #[inline]
 fn unset_proxy() -> Result<()> {
+    let flags = PROXY_TYPE_DIRECT;
     let mut p_opts = Vec::<INTERNET_PER_CONN_OPTIONW>::with_capacity(1);
     p_opts.push(INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_FLAGS,
         Value: {
             let mut v = INTERNET_PER_CONN_OPTIONW_0::default();
-            v.dwValue = PROXY_TYPE_DIRECT;
+            v.dwValue = flags;
             v
         },
     });
-    let mut opts = INTERNET_PER_CONN_OPTION_LISTW {
+    let opts = INTERNET_PER_CONN_OPTION_LISTW {
         dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         dwOptionCount: 1,
         dwOptionError: 0,
@@ -64,31 +74,18 @@ fn unset_proxy() -> Result<()> {
         pszConnection: PWSTR::null(),
     };
 
-    // 局域网 LAN 代理设置
-    apply_option(&opts)?;
-    // 拨号连接/VPN 代理设置
-    let ras_conns = get_ras_connections()?;
-    for ras_conn in ras_conns.iter() {
-        let conn_wide = encode_wide(ras_conn);
-        opts.pszConnection = PWSTR::from_raw(conn_wide.as_ptr() as *mut u16);
-        apply_option(&opts)?;
-        log::debug!("unset RAS[{ras_conn}] proxy success");
-    }
-    notify_proxy_change()
+    apply_proxy_options(opts, flags)
 }
 
 /// set auto proxy
-///
-/// **对于包含中文字符的拨号连接或 VPN 连接，可能无法正确设置其代理，建议使用全英文重命名该连接名称**
 #[inline]
 fn set_auto_proxy(url: &str) -> Result<()> {
+    let flags = PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT;
     let s = encode_wide(url);
     let mut p_opts = Vec::<INTERNET_PER_CONN_OPTIONW>::with_capacity(2);
     p_opts.push(INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_FLAGS,
-        Value: INTERNET_PER_CONN_OPTIONW_0 {
-            dwValue: PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT,
-        },
+        Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: flags },
     });
     p_opts.push(INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL,
@@ -97,7 +94,7 @@ fn set_auto_proxy(url: &str) -> Result<()> {
         },
     });
 
-    let mut opts = INTERNET_PER_CONN_OPTION_LISTW {
+    let opts = INTERNET_PER_CONN_OPTION_LISTW {
         dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         dwOptionCount: 2,
         dwOptionError: 0,
@@ -105,32 +102,19 @@ fn set_auto_proxy(url: &str) -> Result<()> {
         pszConnection: PWSTR::null(),
     };
 
-    // 局域网 LAN 代理设置
-    apply_option(&opts)?;
-    // 拨号连接/VPN 代理设置
-    let ras_conns = get_ras_connections()?;
-    for ras_conn in ras_conns.iter() {
-        let conn_wide = encode_wide(ras_conn);
-        opts.pszConnection = PWSTR::from_raw(conn_wide.as_ptr() as *mut u16);
-        apply_option(&opts)?;
-        log::debug!("set RAS[{ras_conn}] auto proxy success");
-    }
-    notify_proxy_change()
+    apply_proxy_options(opts, flags)
 }
 
 /// set global proxy
-///
-/// **对于包含中文字符的拨号连接或 VPN 连接，可能无法正确设置其代理，建议使用全英文重命名该连接名称**
 #[inline]
 fn set_global_proxy(server: &str, bypass: &str) -> Result<()> {
+    let flags = PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT;
     let s = encode_wide(server);
     let b = encode_wide(bypass);
     let mut p_opts = Vec::<INTERNET_PER_CONN_OPTIONW>::with_capacity(3);
     p_opts.push(INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_FLAGS,
-        Value: INTERNET_PER_CONN_OPTIONW_0 {
-            dwValue: PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT,
-        },
+        Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: flags },
     });
     p_opts.push(INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_PROXY_SERVER,
@@ -145,22 +129,28 @@ fn set_global_proxy(server: &str, bypass: &str) -> Result<()> {
         },
     });
 
-    let mut opts = INTERNET_PER_CONN_OPTION_LISTW {
+    let opts = INTERNET_PER_CONN_OPTION_LISTW {
         dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         dwOptionCount: 3,
         dwOptionError: 0,
         pOptions: p_opts.as_mut_ptr(),
         pszConnection: PWSTR::null(),
     };
-    // 局域网 LAN 代理设置
+    apply_proxy_options(opts, flags)
+}
+
+fn apply_proxy_options(mut opts: INTERNET_PER_CONN_OPTION_LISTW, flags: u32) -> Result<()> {
+    // Keep this crate's proxy writes out of each other's RAS value snapshots.
+    static PROXY_WRITE: Mutex<()> = Mutex::new(());
+    let _write = PROXY_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Apply LAN settings before examining any per-connection values.
     apply_option(&opts)?;
-    // 拨号连接/VPN 代理设置
     let ras_conns = get_ras_connections()?;
-    for ras_conn in ras_conns.iter() {
-        let conn_wide = encode_wide(ras_conn);
+    for connection in &ras_conns {
+        let conn_wide = encode_wide(connection);
         opts.pszConnection = PWSTR::from_raw(conn_wide.as_ptr() as *mut u16);
-        apply_option(&opts)?;
-        log::debug!("set RAS[{ras_conn}] global proxy success");
+        ras_proxy::apply(connection, &ras_conns, flags, || apply_option(&opts))?;
     }
     notify_proxy_change()
 }
@@ -297,7 +287,7 @@ fn parse_proxy_address(address: &str, host: &mut String, port: &mut u16) {
 /// refer: https://learn.microsoft.com/zh-cn/windows/win32/api/ras/nf-ras-rasenumentriesw
 ///
 /// 获取所有远程访问服务 （包含拨号连接和 VPN 连接）
-fn get_ras_connections() -> Result<Vec<String>> {
+fn get_ras_connections() -> Result<Vec<OsString>> {
     log::debug!("start get RAS connections...");
     let mut buffer_size = 0u32;
     let mut entry_count = 0u32;
@@ -325,7 +315,7 @@ fn get_ras_connections() -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-unsafe fn enumerate_ras_entries(buffer_size: u32) -> Result<Vec<String>> {
+unsafe fn enumerate_ras_entries(buffer_size: u32) -> Result<Vec<OsString>> {
     let heap = unsafe { GetProcessHeap()? };
 
     let (buffer_ptr, lp_ras_entry_name) = unsafe {
@@ -358,7 +348,7 @@ unsafe fn enumerate_ras_entries(buffer_size: u32) -> Result<Vec<String>> {
             let entry = unsafe { &*lp_ras_entry_name.offset(i) };
             let name_arr = entry.szEntryName;
             let len = name_arr.iter().position(|&x| x == 0).unwrap_or(0);
-            connections.push(String::from_utf16_lossy(&name_arr[..len]));
+            connections.push(OsString::from_wide(&name_arr[..len]));
         }
         log::debug!(
             "找到 {} 个拨号连接/VPN, {:?}",
